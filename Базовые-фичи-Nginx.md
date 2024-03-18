@@ -77,7 +77,7 @@ location ^~ - более высокий приоритет чем регуляр
 
 try_files $uri =404; - ищем файл в папке root:
 
-```
+```s
 events {
 
 }
@@ -104,7 +104,7 @@ http {
 
 Отключить логирование в location: 
 
-```
+```s
 access_log off;
 error_log off;
 ```
@@ -131,7 +131,7 @@ error_log off;
 
 try_files. Не наследуется. Пример:
 
-```
+```s
 try_files x y z; - сперва пробует x, потом y, потом z
 ```
 
@@ -232,7 +232,7 @@ limit_conn_zone $binary_remote_addr zone=per_ip:5m; - ограничиваем �
 
 это мы просто выделили память. Для реализации спускаемся в location:
 
-```
+```s
 location ... {
     limit_conn per_ip 1; # только 1 соединение за раз
 }
@@ -246,7 +246,7 @@ location ... {
 
 limit_req_zone $binary_remote_addr zone=one_per_sec:5m rate=1r/s; - 1 запрос в секунду
 
-```
+```s
 location ... {
     limit_req zone=one_per_sec burst=5; # размер буфера
 }
@@ -256,7 +256,7 @@ location ... {
 
 Модуль mp4 - не устанаавливается по умолчанию. Нужно указать --with_http_mp4_module. Можно контролировать скорость передачи ответа клиенту и размер буффера.
 
-```
+```s
 location ~ \.mp4$ {
     root /root/;
     mp4;    # определение модуля
@@ -278,7 +278,7 @@ location ~ \.mp4$ {
 
 --with-http_v2_module --with-http_ssl_module (http 2 только с ssl)
 
-```
+```s
 http {
     # HTTPS server
     server {
@@ -318,7 +318,7 @@ sudo apt-get install apache2-utils
 sudo htpasswd -c /etc/nginx/.htpassw name # Пароль
 ```
 
-```
+```s
 location ... {
     auth_basic "Restricted Content"; # ограниченный контент
     auth_basic_user_file /path/to/.htpassw;
@@ -339,14 +339,14 @@ location ... {
 С помощью этого можем удалить всю информацию о том, какая версия nginx используется на сервере.
 
 В контексте http:
-```
+```s
 server_tokens off;
 ```
 
 3. Задание размера буфферов. Против атаки "переполнение буффера"
 
 В контексте http:
-```
+```s
 client_body_buffer_size 16k;
 client_header_buffer_size 1k;
 client_max_body_size 1k;
@@ -356,7 +356,7 @@ large_client_header_buffers 2 1k;
 4. Блокировка User-Agent-ов
 
 В контексте http:
-```
+```s
 if ($http_user_agent ~* badbot) {   # или $http_referer
     return 403;
 }
@@ -364,7 +364,7 @@ if ($http_user_agent ~* badbot) {   # или $http_referer
 
 5. Настройка X-Frame-Options
 
-```
+```s
 add_header X-Frame-Options SAMEORIGIN;  # только с одного домена
 ```
 
