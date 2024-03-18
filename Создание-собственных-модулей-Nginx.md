@@ -58,4 +58,141 @@ struct ngx_module_s {
 };
 ```
 
+Пропущенная частная часть включает версию модуля и подпись и заполняется с использованием предопределенного макроса NGX_MODULE_V1.
 
+Каждый модуль хранит свои приватные данные в поле ctx, распознает конфигурационные директивы, указанные в массиве commands, и может быть вызван на определенных этапах жизненного цикла nginx. Жизненный цикл модуля состоит из следующих событий:
+
+- Обработчики директив конфигурации вызываются по мере их появления в конфигурационных файлах в контексте главного процесса.
+- После успешного разбора конфигурации вызывается обработчик init_module в контексте главного процесса. Обработчик init_module вызывается в главном процессе каждый раз при загрузке конфигурации.
+- Master-процесс создает один или несколько рабочих процессов, и в каждом из них вызывается обработчик init_process.
+- Когда worker-процесс получает команду завершения работы или прекращения работы от главного, он вызывает обработчик exit_process.
+- Master-процесс вызывает обработчик exit_master перед выходом.
+
+Поскольку потоки используются в nginx только как вспомогательное средство ввода/вывода со своим собственным API, обработчики init_thread и exit_thread в настоящее время не вызываются. Также нет обработчика init_master, так как он был бы ненужным перегрузом.
+
+Тип модуля точно определяет, что хранится в поле ctx. Его значение является одним из следующих типов:
+
+- NGX_CORE_MODULE
+- NGX_EVENT_MODULE
+- NGX_HTTP_MODULE
+- NGX_MAIL_MODULE
+- NGX_STREAM_MODULE
+
+NGX_CORE_MODULE является наиболее базовым и, следовательно, наиболее общим и низкоуровневым типом модуля. Другие типы модулей реализованы на его основе и предоставляют более удобный способ работы с соответствующими доменами, такими как обработка событий или HTTP-запросов.
+
+Набор основных модулей включает модули ngx_core_module, ngx_errlog_module, ngx_regex_module, ngx_thread_pool_module и ngx_openssl_module. HTTP-модуль, потоковый модуль, почтовый модуль и модули событий также являются основными модулями. Контекст модуля ядра определяется как:
+
+```c
+typedef struct {
+    ngx_str_t             name;
+    void               *(*create_conf)(ngx_cycle_t *cycle);
+    char               *(*init_conf)(ngx_cycle_t *cycle, void *conf);
+} ngx_core_module_t;
+```
+
+где name - это строка имени модуля, create_conf и init_conf - указатели на функции, которые создают и инициализируют конфигурацию модуля соответственно. Для основных модулей nginx вызывает create_conf перед разбором новой конфигурации и init_conf после успешного разбора всей конфигурации. Типичная функция create_conf выделяет память для конфигурации и устанавливает значения по умолчанию.
+
+Например, упрощенный модуль с именем ngx_foo_module может выглядеть так:
+
+```c
+/*
+ * Copyright (C) Author.
+ */
+
+
+#include <ngx_config.h>
+#include <ngx_core.h>
+
+
+typedef struct {
+    ngx_flag_t  enable;
+} ngx_foo_conf_t;
+
+
+static void *ngx_foo_create_conf(ngx_cycle_t *cycle);
+static char *ngx_foo_init_conf(ngx_cycle_t *cycle, void *conf);
+
+static char *ngx_foo_enable(ngx_conf_t *cf, void *post, void *data);
+static ngx_conf_post_t  ngx_foo_enable_post = { ngx_foo_enable };
+
+
+static ngx_command_t  ngx_foo_commands[] = {
+
+    { ngx_string("foo_enabled"),
+      NGX_MAIN_CONF|NGX_DIRECT_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      0,
+      offsetof(ngx_foo_conf_t, enable),
+      &ngx_foo_enable_post },
+
+      ngx_null_command
+};
+
+
+static ngx_core_module_t  ngx_foo_module_ctx = {
+    ngx_string("foo"),
+    ngx_foo_create_conf,
+    ngx_foo_init_conf
+};
+
+
+ngx_module_t  ngx_foo_module = {
+    NGX_MODULE_V1,
+    &ngx_foo_module_ctx,                   /* module context */
+    ngx_foo_commands,                      /* module directives */
+    NGX_CORE_MODULE,                       /* module type */
+    NULL,                                  /* init master */
+    NULL,                                  /* init module */
+    NULL,                                  /* init process */
+    NULL,                                  /* init thread */
+    NULL,                                  /* exit thread */
+    NULL,                                  /* exit process */
+    NULL,                                  /* exit master */
+    NGX_MODULE_V1_PADDING
+};
+
+
+static void *
+ngx_foo_create_conf(ngx_cycle_t *cycle)
+{
+    ngx_foo_conf_t  *fcf;
+
+    fcf = ngx_pcalloc(cycle->pool, sizeof(ngx_foo_conf_t));
+    if (fcf == NULL) {
+        return NULL;
+    }
+
+    fcf->enable = NGX_CONF_UNSET;
+
+    return fcf;
+}
+
+
+static char *
+ngx_foo_init_conf(ngx_cycle_t *cycle, void *conf)
+{
+    ngx_foo_conf_t *fcf = conf;
+
+    ngx_conf_init_value(fcf->enable, 0);
+
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_foo_enable(ngx_conf_t *cf, void *post, void *data)
+{
+    ngx_flag_t  *fp = data;
+
+    if (*fp == 0) {
+        return NGX_CONF_OK;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, cf->log, 0, "Foo Module is enabled");
+
+    return NGX_CONF_OK;
+}
+```
+
+## Configuration Directives
+продолжить перевод отсюда
