@@ -1,3 +1,4 @@
+Это конспект лекций отсюда: https://www.youtube.com/watch?v=dHsv8EnhSgQ&list=PLhgRAQ8BwWFa7ulOkX0qi5UfVizGD_-Rc
 # Nginx - в первую очередь обратный прокси-сервер (не совсем web-сервер)
 
 ## vs Apache:
