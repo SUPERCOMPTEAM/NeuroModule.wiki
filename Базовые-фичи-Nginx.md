@@ -24,7 +24,8 @@ service nginx status - просмотр текущего состояния ngin
 wiki/install/mainline
 
 sudo apt-get install libpcre3 libpcre3-dev libssl-dev zlib1g-dev - либы
-sudo ./configure --sbin-path=/usr/bin/nginx --conf-path=/etc/nginx/nginx.conf --error-log-path=/var/log/nginx/error.log --http-log-path=/var/log/nginx/access.log --with-debug --with-pcre --with-http_ssl_module
+
+./configure --sbin-path=/usr/bin/nginx --conf-path=/etc/nginx/nginx.conf --error-log-path=/var/log/nginx/error.log --http-log-path=/var/log/nginx/access.log --with-debug --with-pcre --with-http_ssl_module
 
 https://www.nginx.com/resources/wiki/start/topics/tutorials/installoptions/ - флаги компиляции
 
