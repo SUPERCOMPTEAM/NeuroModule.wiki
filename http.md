@@ -282,6 +282,17 @@ typedef struct {
 ```
 
 Где:
-The difference between functions is that the ngx_http_get_indexed_variable() returns a cached value and ngx_http_get_flushed_variable() flushes the cache for non-cacheable variables.
 
-Some modules, such as SSI and Perl, need to deal with variables for which the name is not known at configuration time. An index therefore cannot be used to access them, but the ngx_http_get_variable(r, name, key) function is available. It searches for a variable with a given name and its hash key derived from the name.
+- len — Длина значения
+- data — Само значение
+- valid — Значение действительно
+- not_found — Переменная не найдена, и, следовательно, поля data и len неактуальны; это может произойти, например, с переменными типа $arg_foo, когда соответствующий аргумент не был передан в запрос
+- no_cacheable — Не кэшировать результат
+escape — Используется внутри модуля логирования для отметки значений, которые требуют экранирования при выводе.
+
+Функции ngx_http_get_flushed_variable() и ngx_http_get_indexed_variable() используются для получения значения переменной. У них один и тот же интерфейс — они принимают HTTP-запрос r в качестве контекста для оценки переменной и индекс, идентифицирующий её. Пример типичного использования:
+
+Разница между функциями заключается в том, что ngx_http_get_indexed_variable() возвращает кэшированное значение, а ngx_http_get_flushed_variable() очищает кэш для некэшируемых переменных.
+
+Некоторым модулям, таким как SSI и Perl, необходимо работать с переменными, имя которых не известно на этапе конфигурации. Поэтому они не могут использовать индекс для доступа к ним, но доступна функция ngx_http_get_variable(r, name, key). Она ищет переменную с данным именем и ее hash-key, полученный из имени.
+
