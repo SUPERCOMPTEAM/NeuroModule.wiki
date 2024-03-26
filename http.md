@@ -185,4 +185,103 @@ ngx_http_foo(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 - NGX_HTTP_PRECONTENT_PHASE — Фаза для вызова обработчиков перед генерацией контента. Стандартные модули, такие как ngx_http_try_files_module и ngx_http_mirror_module, регистрируют свои обработчики на этой фазе.
 - NGX_HTTP_CONTENT_PHASE — Фаза, на которой обычно генерируется ответ. На этой фазе свои обработчики регистрируют несколько стандартных модулей nginx, включая ngx_http_index_module или ngx_http_static_module. Они вызываются последовательно, пока один из них не сформирует вывод. Также возможно установить обработчики контента для каждого местоположения. Если в конфигурации местоположения ngx_http_core_module установлен обработчик, он вызывается как обработчик контента, и обработчики, установленные на этой фазе, игнорируются.
 - NGX_HTTP_LOG_PHASE — Фаза, на которой выполняется логирование запросов. В настоящее время только ngx_http_log_module регистрирует свой обработчик на этом этапе для логирования доступа. Обработчики фазы логирования вызываются в самом конце обработки запроса, непосредственно перед освобождением запроса.
+
 Ниже приведен пример обработчика фазы preaccess.
+
+```c
+static ngx_http_module_t  ngx_http_foo_module_ctx = {
+    NULL,                                  /* preconfiguration */
+    ngx_http_foo_init,                     /* postconfiguration */
+
+    NULL,                                  /* create main configuration */
+    NULL,                                  /* init main configuration */
+
+    NULL,                                  /* create server configuration */
+    NULL,                                  /* merge server configuration */
+
+    NULL,                                  /* create location configuration */
+    NULL                                   /* merge location configuration */
+};
+
+
+static ngx_int_t
+ngx_http_foo_handler(ngx_http_request_t *r)
+{
+    ngx_table_elt_t  *ua;
+
+    ua = r->headers_in.user_agent;
+
+    if (ua == NULL) {
+        return NGX_DECLINED;
+    }
+
+    /* reject requests with "User-Agent: foo" */
+    if (ua->value.len == 3 && ngx_strncmp(ua->value.data, "foo", 3) == 0) {
+        return NGX_HTTP_FORBIDDEN;
+    }
+
+    return NGX_DECLINED;
+}
+
+
+static ngx_int_t
+ngx_http_foo_init(ngx_conf_t *cf)
+{
+    ngx_http_handler_pt        *h;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_PREACCESS_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_foo_handler;
+
+    return NGX_OK;
+}
+```
+
+Обработчики фаз ожидают возврата определенных кодов:
+
+- NGX_OK — Переход к следующей фазе.
+- NGX_DECLINED — Переход к следующему обработчику текущей фазы. Если текущий обработчик является последним в текущей фазе, переход к следующей фазе.
+- NGX_AGAIN, NGX_DONE — Приостановка обработки фазы до какого-то будущего события, которое может быть асинхронной операцией ввода/вывода или просто задержкой, например. Предполагается, что обработка фазы будет возобновлена позже путем вызова ngx_http_core_run_phases().
+Любое другое значение, возвращаемое обработчиком фазы, рассматривается как код завершения запроса, в частности, код HTTP-ответа. Запрос завершается с предоставленным кодом.
+Для некоторых фаз коды возврата трактуются немного по-другому. На фазе контента любой код возврата, отличный от NGX_DECLINED, считается кодом завершения. Любой код возврата от обработчиков контента местоположения считается кодом завершения. На фазе доступа, в режиме satisfy any, любой код возврата, отличный от NGX_OK, NGX_DECLINED, NGX_AGAIN, NGX_DONE, считается отказом. Если ни один из последующих обработчиков доступа не разрешит или не запретит доступ с другим кодом, код отказа станет кодом завершения.
+
+## Переменные
+
+Переменные могут быть ссылаться по индексу (это наиболее распространенный метод) или по имени (см. ниже). Индекс создается на этапе конфигурации, когда переменная добавляется в конфигурацию. Чтобы получить индекс переменной, используйте ngx_http_get_variable_index():
+
+```c
+ngx_str_t  name;  /* ngx_string("foo") */
+ngx_int_t  index;
+
+index = ngx_http_get_variable_index(cf, &name);
+```
+
+Здесь cf — это указатель на конфигурацию nginx, а name указывает на строку, содержащую имя переменной. Функция возвращает NGX_ERROR в случае ошибки или допустимый индекс в противном случае, который обычно сохраняется где-то в конфигурации модуля для будущего использования.
+
+Все HTTP-переменные оцениваются в контексте данного HTTP-запроса, и результаты специфичны для этого запроса и кэшируются в нем. Все функции, оценивающие переменные, возвращают тип ngx_http_variable_value_t, представляющий значение переменной:
+
+```c
+typedef ngx_variable_value_t  ngx_http_variable_value_t;
+
+typedef struct {
+    unsigned    len:28;
+
+    unsigned    valid:1;
+    unsigned    no_cacheable:1;
+    unsigned    not_found:1;
+    unsigned    escape:1;
+
+    u_char     *data;
+} ngx_variable_value_t;
+```
+
+Где:
+The difference between functions is that the ngx_http_get_indexed_variable() returns a cached value and ngx_http_get_flushed_variable() flushes the cache for non-cacheable variables.
+
+Some modules, such as SSI and Perl, need to deal with variables for which the name is not known at configuration time. An index therefore cannot be used to access them, but the ngx_http_get_variable(r, name, key) function is available. It searches for a variable with a given name and its hash key derived from the name.
