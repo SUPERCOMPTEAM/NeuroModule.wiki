@@ -296,7 +296,217 @@ escape — Используется внутри модуля логирован
 
 Некоторым модулям, таким как SSI и Perl, необходимо работать с переменными, имя которых не известно на этапе конфигурации. Поэтому они не могут использовать индекс для доступа к ним, но доступна функция ngx_http_get_variable(r, name, key). Она ищет переменную с данным именем и ее hash-key, полученный из имени.
 
-......
+## Создание переменных
+
+Для создания переменной используйте функцию ngx_http_add_variable(). В качестве аргументов она принимает конфигурацию (где переменная регистрируется), имя переменной и флаги, которые контролируют поведение функции:
+
+- NGX_HTTP_VAR_CHANGEABLE — Включает возможность переопределения переменной: нет конфликта, если другой модуль определяет переменную с тем же именем. Это позволяет директиве set переопределять переменные.
+- NGX_HTTP_VAR_NOCACHEABLE — Отключает кэширование, что полезно для переменных, таких как $time_local.
+- NGX_HTTP_VAR_NOHASH — Указывает, что эта переменная доступна только по индексу, а не по имени. Это небольшая оптимизация для использования, когда известно, что переменная не нужна в модулях типа SSI или Perl.
+- NGX_HTTP_VAR_PREFIX — Имя переменной является префиксом. В этом случае обработчик должен реализовать дополнительную логику для получения значения конкретной переменной. Например, все переменные "arg_" обрабатываются одним и тем же обработчиком, который выполняет поиск в аргументах запроса и возвращает значение конкретного аргумента.
+Функция возвращает NULL в случае ошибки или указатель на ngx_http_variable_t в противном случае:
+
+```c
+struct ngx_http_variable_s {
+    ngx_str_t                     name;
+    ngx_http_set_variable_pt      set_handler;
+    ngx_http_get_variable_pt      get_handler;
+    uintptr_t                     data;
+    ngx_uint_t                    flags;
+    ngx_uint_t                    index;
+};
+```
+
+Обработчики get и set вызываются для получения или установки значения переменной, data передается обработчикам переменных, а index содержит присвоенный индекс переменной, используемый для ссылки на переменную.
+
+Обычно модуль создает null-terminated статический массив структур ngx_http_variable_t и обрабатывает его на этапе предварительной конфигурации для добавления переменных в конфигурацию, например:
+
+```c
+static ngx_http_variable_t  ngx_http_foo_vars[] = {
+
+    { ngx_string("foo_v1"), NULL, ngx_http_foo_v1_variable, 0, 0, 0 },
+
+      ngx_http_null_variable
+};
+
+static ngx_int_t
+ngx_http_foo_add_variables(ngx_conf_t *cf)
+{
+    ngx_http_variable_t  *var, *v;
+
+    for (v = ngx_http_foo_vars; v->name.len; v++) {
+        var = ngx_http_add_variable(cf, &v->name, v->flags);
+        if (var == NULL) {
+            return NGX_ERROR;
+        }
+
+        var->get_handler = v->get_handler;
+        var->data = v->data;
+    }
+
+    return NGX_OK;
+}
+```
+Эта функция используется для инициализации preconfiguration поля контекста модуля HTTP, и вызывается перед разбором конфигурации HTTP, чтобы парсер мог ссылаться на эти переменные.
+
+Обработчик get отвечает за вычисление переменной в контексте конкретного запроса, например:
+
+```c
+static ngx_int_t
+ngx_http_variable_connection(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    u_char  *p;
+
+    p = ngx_pnalloc(r->pool, NGX_ATOMIC_T_LEN);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    v->len = ngx_sprintf(p, "%uA", r->connection->number) - p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    v->data = p;
+
+    return NGX_OK;
+}
+```
+
+В случае внутренней ошибки (например, неудачного выделения памяти) функция возвращает NGX_ERROR, иначе - NGX_OK. Чтобы узнать статус оценки переменной, изучите флаги в ngx_http_variable_value_t (см. описание выше).
+
+Обработчик set позволяет устанавливать свойство, на которое ссылается переменная. Например, обработчик set переменной $limit_rate изменяет поле limit_rate запроса:
+
+```c
+...
+{ ngx_string("limit_rate"), ngx_http_variable_request_set_size,
+  ngx_http_variable_request_get_size,
+  offsetof(ngx_http_request_t, limit_rate),
+  NGX_HTTP_VAR_CHANGEABLE|NGX_HTTP_VAR_NOCACHEABLE, 0 },
+...
+
+static void
+ngx_http_variable_request_set_size(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ssize_t    s, *sp;
+    ngx_str_t  val;
+
+    val.len = v->len;
+    val.data = v->data;
+
+    s = ngx_parse_size(&val);
+
+    if (s == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "invalid size \"%V\"", &val);
+        return;
+    }
+
+    sp = (ssize_t *) ((char *) r + data);
+
+    *sp = s;
+
+    return;
+}
+```
+
+## Сложные значения
+
+Сложное (complex) значение, несмотря на свое название, предоставляет простой способ оценки выражений, которые могут содержать текст, переменные и их комбинации.
+
+Описание сложного значения в функции ngx_http_compile_complex_value компилируется на этапе конфигурации в ngx_http_complex_value_t, который используется во время выполнения для получения результатов оценки выражения.
+
+```c
+ngx_str_t                         *value;
+ngx_http_complex_value_t           cv;
+ngx_http_compile_complex_value_t   ccv;
+
+value = cf->args->elts; /* directive arguments */
+
+ngx_memzero(&ccv, sizeof(ngx_http_compile_complex_value_t));
+
+ccv.cf = cf;
+ccv.value = &value[1];
+ccv.complex_value = &cv;
+ccv.zero = 1;
+ccv.conf_prefix = 1;
+
+if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
+    return NGX_CONF_ERROR;
+}
+```
+
+Здесь ccv содержит все параметры, необходимые для инициализации комплексного значения cv:
+
+- cf — указатель на конфигурацию
+- value — строка для разбора (ввод)
+- complex_value — скомпилированное значение (вывод)
+- zero — флаг, который включает нулевое завершение значения
+- conf_prefix — добавляет префикс к результату с префиксом конфигурации (директория, где в данный момент nginx ищет конфигурацию)
+- root_prefix — добавляет префикс к результату с основным префиксом nginx (нормальный префикс установки nginx)
+Флаг zero полезен, если результаты должны быть переданы в библиотеки, которые требуют строк с нулевым завершением, а префиксы удобны при работе с именами файлов.
+
+После успешной компиляции cv.lengths содержит информацию о наличии переменных в выражении. Значение NULL означает, что выражение содержит только статический текст и может быть храниться в виде простой строки, а не как комплексное значение.
+
+Функция ngx_http_set_complex_value_slot() является удобной функцией, используемой для полной инициализации комплексного значения непосредственно в директиве объявления.
+
+Во время выполнения комплексное значение может быть вычислено с использованием функции ngx_http_complex_value():
+
+```c
+ngx_str_t  res;
+
+if (ngx_http_complex_value(r, &cv, &res) != NGX_OK) {
+    return NGX_ERROR;
+}
+```
+
+С учетом запроса r и ранее скомпилированного значения cv, функция оценивает выражение и записывает результат в res.
+
+## Перенаправление запросов
+
+HTTP запрос всегда связан с location через поле loc_conf структуры ngx_http_request_t. Это означает, что в любой момент конфигурация location любого модуля может быть получена из запроса, с помощью вызова ngx_http_get_module_loc_conf(r, module). location запроса может изменяться несколько раз в течение его жизни. Изначально запросу назначается server location по умолчанию. Если запрос переключается на другой сервер (выбранный заголовком HTTP "Host" или расширением SSL SNI), запрос также переключается на location по умолчанию этого сервера. Следующее изменение location происходит на фазе запроса NGX_HTTP_FIND_CONFIG_PHASE. На этой фазе location выбирается по URI запроса из всех неименованных location, настроенных для сервера. Модуль ngx_http_rewrite_module может изменить URI запроса на фазе запроса NGX_HTTP_REWRITE_PHASE в результате директивы перезаписи и отправить запрос обратно на фазу NGX_HTTP_FIND_CONFIG_PHASE для выбора нового location на основе нового URI.
+
+Также можно перенаправить запрос на новый location в любой момент, вызвав одну из функций ngx_http_internal_redirect(r, uri, args) или ngx_http_named_location(r, name).
+
+Функция ngx_http_internal_redirect(r, uri, args) изменяет URI запроса и возвращает его на фазу NGX_HTTP_SERVER_REWRITE_PHASE. Затем запрос продолжается с location сервера по умолчанию. Позже, на фазе NGX_HTTP_FIND_CONFIG_PHASE, новый location выбирается на основе нового URI запроса.
+
+В следующем примере выполняется внутреннее перенаправление с новыми аргументами запроса.
+
+```c
+ngx_int_t
+ngx_http_foo_redirect(ngx_http_request_t *r)
+{
+    ngx_str_t  uri, args;
+
+    ngx_str_set(&uri, "/foo");
+    ngx_str_set(&args, "bar=1");
+
+    return ngx_http_internal_redirect(r, &uri, &args);
+}
+```
+
+Функция ngx_http_named_location(r, name) перенаправляет запрос на именованный location. Имя location передается в качестве аргумента. location ищется среди всех именованных location текущего сервера, после чего запрос переходит на фазу NGX_HTTP_REWRITE_PHASE.
+
+В следующем примере происходит перенаправление на именованный location @foo.
+
+```c
+ngx_int_t
+ngx_http_foo_named_redirect(ngx_http_request_t *r)
+{
+    ngx_str_t  name;
+
+    ngx_str_set(&name, "foo");
+
+    return ngx_http_named_location(r, &name);
+}
+```
+
+Обе функции - ngx_http_internal_redirect(r, uri, args) и ngx_http_named_location(r, name) могут быть вызваны, когда модули nginx уже сохраняют некоторые контексты в поле ctx запроса. Возможно, что эти контексты могут стать несовместимыми с новой конфигурацией location. Для предотвращения несогласованности, все контексты запроса стираются обеими функциями перенаправления.
+
+Вызов функций ngx_http_internal_redirect(r, uri, args) или ngx_http_named_location(r, name) увеличивает счетчик запросов. Для последовательного подсчета ссылок запросов, вызовите ngx_http_finalize_request(r, NGX_DONE) после перенаправления запроса. Это завершит текущий путь кода запроса и уменьшит счетчик.
+
+Перенаправленные и переписанные запросы становятся внутренними и могут обращаться к внутренним местоположениям. У внутренних запросов установлен флаг internal.
 
 ## Балансировка нагрузки
 
