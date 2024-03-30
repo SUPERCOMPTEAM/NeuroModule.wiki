@@ -508,6 +508,827 @@ ngx_http_foo_named_redirect(ngx_http_request_t *r)
 
 Перенаправленные и переписанные запросы становятся внутренними и могут обращаться к внутренним местоположениям. У внутренних запросов установлен флаг internal.
 
+## Подзапросы
+
+Область подзапросов в основном используется для вставки выходных данных одного запроса в другой, возможно, в сочетании с другими данными. Подзапрос выглядит как обычный запрос, в котором buy делится некоторыми данными со своим родителем. В частности, здесь указаны все поля, связанные с вводом данных клиентом, поскольку подзапрос не получает никаких других входных данных от клиента. Поле parent запроса для подзапроса содержит ссылку на этот родительский запрос и имеет значение NULL для основного запроса. Поле main содержит ссылку на основной запрос в группе запросов.
+
+Подзапрос запускается на фазе NGX_HTTP_SERVER_REWRITE_PHASE. Он проходит через те же последующие фазы, что и обычный запрос, и ему назначается местоположение на основе его собственного URI.
+
+Заголовок вывода в подзапросе всегда игнорируется. ngx_http_postpone_filter помещает тело вывода подзапроса в правильное положение относительно других данных, полученных родительским запросом.
+
+Подзапросы связаны с концепцией активных запросов. Запрос r считается активным, если c->data == r, где c - объект подключения к клиенту. В любой данный момент только активному запросу из группы запросов разрешено выводить свои буферы клиенту. Неактивный запрос все еще может отправлять свои выходные данные в цепочку фильтров, но он не проходит дальше ngx_http_postpone_filter и остается в буфере этого фильтра до тех пор, пока запрос не станет активным. Вот несколько правил активации запроса:
+
+- Изначально основной запрос активен.
+- Первый подзапрос активного запроса становится активным сразу после создания.
+- ngx_http_postpone_filter активирует следующий запрос в списке подзапросов активного запроса, как только будут отправлены все данные, предшествующие этому запросу.
+- Когда запрос завершен, активируется его родительский элемент.
+
+Создайте подзапрос, вызвав функцию ngx_http_subrequest(r, uri, args, psr, ps, flags), где r - родительский запрос, uri и args - это URI и аргументы подзапроса, psr - выходной параметр, который получает вновь созданную ссылку на подзапрос, ps - callback для уведомления родительского запроса о том, что подзапрос завершается, а flags - это битовая маска флагов. Доступны следующие флаги:
+
+- NGX_HTTP_SUBREQUEST_IN_MEMORY - Выходные данные не отправляются клиенту, а сохраняются в памяти. Флаг влияет только на подзапросы, которые обрабатываются одним из прокси-модулей. После завершения подзапроса его выходные данные доступны в r->out типа ngx_buf_t.
+- NGX_HTTP_SUBREQUEST_WAITED - Флаг завершения для подзапроса устанавливается, даже если он не активен в момент завершения. Этот флаг используется фильтром SSI.
+- NGX_HTTP_SUBREQUEST_CLONE - Подзапрос создается как клон родительского запроса. Он запускается в том же месте и начинается с той же фазы, что и родительский запрос.
+В следующем примере создается подзапрос с URI /foo.
+
+```c
+ngx_int_t            rc;
+ngx_str_t            uri;
+ngx_http_request_t  *sr;
+
+...
+
+ngx_str_set(&uri, "/foo");
+
+rc = ngx_http_subrequest(r, &uri, NULL, &sr, NULL, 0);
+if (rc == NGX_ERROR) {
+    /* error */
+}
+```
+
+В этом примере выполняется клонирование текущего запроса и устанавливается обратный вызов завершения для подзапроса.
+
+```c
+ngx_int_t
+ngx_http_foo_clone(ngx_http_request_t *r)
+{
+    ngx_http_request_t          *sr;
+    ngx_http_post_subrequest_t  *ps;
+
+    ps = ngx_palloc(r->pool, sizeof(ngx_http_post_subrequest_t));
+    if (ps == NULL) {
+        return NGX_ERROR;
+    }
+
+    ps->handler = ngx_http_foo_subrequest_done;
+    ps->data = "foo";
+
+    return ngx_http_subrequest(r, &r->uri, &r->args, &sr, ps,
+                               NGX_HTTP_SUBREQUEST_CLONE);
+}
+
+
+ngx_int_t
+ngx_http_foo_subrequest_done(ngx_http_request_t *r, void *data, ngx_int_t rc)
+{
+    char  *msg = (char *) data;
+
+    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                  "done subrequest r:%p msg:%s rc:%i", r, msg, rc);
+
+    return rc;
+}
+```
+
+Подзапросы обычно создаются в основном фильтре, и в этом случае их выходные данные могут обрабатываться как выходные данные любого явного запроса. Это означает, что в конечном итоге результат подзапроса отправляется клиенту после всех явных буферов, которые были переданы перед созданием подзапроса, и перед любыми буферами, которые были переданы после создания. Этот порядок сохраняется даже для больших иерархий подзапросов. В следующем примере выходные данные из подзапроса вставляются после всех буферов данных запроса, но перед конечным буфером с флагом last_buf.
+
+```c
+ngx_int_t
+ngx_http_foo_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    ngx_int_t                   rc;
+    ngx_buf_t                  *b;
+    ngx_uint_t                  last;
+    ngx_chain_t                *cl, out;
+    ngx_http_request_t         *sr;
+    ngx_http_foo_filter_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_foo_filter_module);
+    if (ctx == NULL) {
+        return ngx_http_next_body_filter(r, in);
+    }
+
+    last = 0;
+
+    for (cl = in; cl; cl = cl->next) {
+        if (cl->buf->last_buf) {
+            cl->buf->last_buf = 0;
+            cl->buf->last_in_chain = 1;
+            cl->buf->sync = 1;
+            last = 1;
+        }
+    }
+
+    /* Output explicit output buffers */
+
+    rc = ngx_http_next_body_filter(r, in);
+
+    if (rc == NGX_ERROR || !last) {
+        return rc;
+    }
+
+    /*
+     * Create the subrequest.  The output of the subrequest
+     * will automatically be sent after all preceding buffers,
+     * but before the last_buf buffer passed later in this function.
+     */
+
+    if (ngx_http_subrequest(r, ctx->uri, NULL, &sr, NULL, 0) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_http_set_ctx(r, NULL, ngx_http_foo_filter_module);
+
+    /* Output the final buffer with the last_buf flag */
+
+    b = ngx_calloc_buf(r->pool);
+    if (b == NULL) {
+        return NGX_ERROR;
+    }
+
+    b->last_buf = 1;
+
+    out.buf = b;
+    out.next = NULL;
+
+    return ngx_http_output_filter(r, &out);
+}
+```
+
+Подзапрос также может быть создан для других целей, помимо вывода данных. Например, модуль nginx_http_auth_request_module создает подзапрос на этапе NGINX_HTTP_ACCESS_PHASE. Чтобы отключить вывод на этом этапе, для подзапроса устанавливается флаг header_only. Это предотвращает отправку тела подзапроса клиенту. Обратите внимание, что заголовок подзапроса никогда не отправляется клиенту. Результат подзапроса может быть проанализирован в обработчике обратного вызова.
+
+## Завершение запроса
+
+HTTP-запрос завершается вызовом функции ngx_http_finalize_request(r, rc). Обычно он завершается обработчиком содержимого после отправки всех выходных буферов в цепочку фильтров. На этом этапе все выходные данные могут быть отправлены клиенту не полностью, а часть их останется в буфере где-то в цепочке фильтров. Если это так, функция ngx_http_finalize_request(r, rc) автоматически устанавливает специальный обработчик ngx_http_writer(r) для завершения отправки выходных данных. Запрос также завершается в случае ошибки или если клиенту необходимо вернуть стандартный код HTTP-ответа.
+
+Функция ngx_http_finalize_request(r, rc) ожидает следующие значения rc:
+
+- NGX_DONE - Быстрое завершение. Уменьшите количество запросов и уничтожьте запрос, если оно достигнет нуля. Клиентское соединение может быть использовано для дополнительных запросов после того, как текущий запрос будет удален.
+- NGX_ERROR, NGX_HTTP_REQUEST_TIME_OUT (408), NGX_HTTP_CLIENT_CLOSED_REQUEST (499) - Завершение обработки ошибки. Завершите запрос как можно скорее и закройте клиентское соединение.
+- NGX_HTTP_CREATED (201), NGX_HTTP_NO_CONTENT (204), коды больше или равны NGX_HTTP_SPECIAL_RESPONSE (300) - Завершение специального ответа. Для получения этих значений nginx либо отправляет клиенту страницу ответа по умолчанию для кода, либо выполняет внутреннее перенаправление в местоположение error_page, если это настроено для кода.
+
+Другие коды считаются успешными кодами завершения и могут активировать программу записи запросов для завершения отправки текста ответа. Как только текст полностью отправлен, количество запросов уменьшается. Если оно достигает нуля, запрос удаляется, но клиентское соединение все еще может использоваться для других запросов. Если результат положительный, то в запросе есть незавершенные действия, которые будут завершены позже.
+
+## Тело запроса
+
+Для обработки тела клиентского запроса nginx предоставляет функции ngx_http_read_client_request_body(r, post_handler) и ngx_http_discard_request_body(r). Для обработки тела клиентского запроса nginx предоставляет функции ngx_http_read_client_request_body(r, post_handler). Первая функция считывает текст запроса и делает его доступным через поле запроса request_body. Вторая функция дает команду nginx отклонить (прочитать и проигнорировать) текст запроса. Одна из этих функций должна вызываться для каждого запроса. Обычно вызов выполняется обработчиком содержимого.
+
+Чтение или удаление текста запроса клиента из подзапроса запрещено. Это всегда должно выполняться в основном запросе. Когда создается подзапрос, он наследует родительский объект request_body, который может быть использован подзапросом, если основной запрос ранее прочитал тело запроса.
+
+Функция ngx_http_read_client_request_body(r, post_handler) запускает процесс чтения тела запроса. Когда тело полностью прочитано, вызывается обратный вызов post_handler для продолжения обработки запроса. Если тело запроса отсутствует или уже было прочитано, немедленно вызывается обратный вызов. Функция ngx_http_read_client_request_body(r, post_handler) выделяет поле запроса request_body типа ngx_http_request_body_t. Поле bufs этого объекта сохраняет результат в виде цепочки буферов. Текст может быть сохранен в буферах памяти или файловых буферах, если емкость, указанная директивой client_body_buffer_size, недостаточна для размещения всего текста в памяти.
+
+В следующем примере считывается текст запроса клиента и возвращается его размер.
+
+```c
+ngx_int_t
+ngx_http_foo_content_handler(ngx_http_request_t *r)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_read_client_request_body(r, ngx_http_foo_init);
+
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+        /* error */
+        return rc;
+    }
+
+    return NGX_DONE;
+}
+
+
+void
+ngx_http_foo_init(ngx_http_request_t *r)
+{
+    off_t         len;
+    ngx_buf_t    *b;
+    ngx_int_t     rc;
+    ngx_chain_t  *in, out;
+
+    if (r->request_body == NULL) {
+        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
+
+    len = 0;
+
+    for (in = r->request_body->bufs; in; in = in->next) {
+        len += ngx_buf_size(in->buf);
+    }
+
+    b = ngx_create_temp_buf(r->pool, NGX_OFF_T_LEN);
+    if (b == NULL) {
+        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
+
+    b->last = ngx_sprintf(b->pos, "%O", len);
+    b->last_buf = (r == r->main) ? 1 : 0;
+    b->last_in_chain = 1;
+
+    r->headers_out.status = NGX_HTTP_OK;
+    r->headers_out.content_length_n = b->last - b->pos;
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        ngx_http_finalize_request(r, rc);
+        return;
+    }
+
+    out.buf = b;
+    out.next = NULL;
+
+    rc = ngx_http_output_filter(r, &out);
+
+    ngx_http_finalize_request(r, rc);
+}
+```
+
+Следующие поля запроса определяют, как считывается тело запроса:
+
+- request_body_in_single_buf - Считывает тело в один буфер памяти.
+- request_body_in_file_only - Всегда считывайте текст файла, даже если он помещается в буфер памяти.
+- request_body_in_persistent_file - Не отключайте ссылку на файл сразу после создания. Файл с этим флагом может быть перемещен в другой каталог.
+- request_body_in_clean_file - Отключает связь с файлом после завершения запроса. Это может быть полезно, когда файл должен был быть перемещен в другой каталог, но по какой-либо причине не был перемещен.
+- request_body_file_group_access - Включить групповой доступ к файлу, заменив маску доступа по умолчанию 0600 на 0660.
+- request_body_file_log_level - уровень серьезности, при котором регистрируются ошибки файла.
+- request_body_no_buffering - Считывание тела запроса без буферизации.
+
+Флаг request_body_no_buffering включает небуферизованный режим чтения тела запроса. В этом режиме, после вызова функции ngx_http_read_client_request_body(), цепочка bufs может содержать только часть тела. Чтобы прочитать следующую часть, вызовите функцию ngx_http_read_unbuffered_request_body(r). Возвращаемое значение NGX_AGAIN и флаг запроса reading_body указывают на то, что доступно больше данных. Если значение bufs равно NULL после вызова этой функции, в данный момент нечего читать. Обратный вызов read_event_handler запроса будет вызван, когда будет доступна следующая часть тела запроса.
+
+## Фильтры тела запроса
+
+После считывания основной части запроса она передается в цепочку фильтров основной части запроса путем вызова первого обработчика основной части, хранящегося в переменной ngx_http_top_request_body_filter. Предполагается, что каждый обработчик вызывает следующий обработчик в цепочке до тех пор, пока не будет вызван последний обработчик next_http_request_body_save_filter(r, cl). Этот обработчик собирает буферы в r->request_body->bufs и при необходимости записывает их в файл. Последний буфер тела запроса имеет ненулевой флаг last_buf.
+
+Если фильтр планирует задерживать буферизацию данных, он должен установить флаг r->request_body->filter_need_buffering равным 1 при первом вызове.
+
+Ниже приведен пример простого фильтра тела запроса, который задерживает тело запроса на одну секунду.
+
+```c
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+
+
+#define NGX_HTTP_DELAY_BODY  1000
+
+
+typedef struct {
+    ngx_event_t   event;
+    ngx_chain_t  *out;
+} ngx_http_delay_body_ctx_t;
+
+
+static ngx_int_t ngx_http_delay_body_filter(ngx_http_request_t *r,
+    ngx_chain_t *in);
+static void ngx_http_delay_body_cleanup(void *data);
+static void ngx_http_delay_body_event_handler(ngx_event_t *ev);
+static ngx_int_t ngx_http_delay_body_init(ngx_conf_t *cf);
+
+
+static ngx_http_module_t  ngx_http_delay_body_module_ctx = {
+    NULL,                          /* preconfiguration */
+    ngx_http_delay_body_init,      /* postconfiguration */
+
+    NULL,                          /* create main configuration */
+    NULL,                          /* init main configuration */
+
+    NULL,                          /* create server configuration */
+    NULL,                          /* merge server configuration */
+
+    NULL,                          /* create location configuration */
+    NULL                           /* merge location configuration */
+};
+
+
+ngx_module_t  ngx_http_delay_body_filter_module = {
+    NGX_MODULE_V1,
+    &ngx_http_delay_body_module_ctx, /* module context */
+    NULL,                          /* module directives */
+    NGX_HTTP_MODULE,               /* module type */
+    NULL,                          /* init master */
+    NULL,                          /* init module */
+    NULL,                          /* init process */
+    NULL,                          /* init thread */
+    NULL,                          /* exit thread */
+    NULL,                          /* exit process */
+    NULL,                          /* exit master */
+    NGX_MODULE_V1_PADDING
+};
+
+
+static ngx_http_request_body_filter_pt   ngx_http_next_request_body_filter;
+
+
+static ngx_int_t
+ngx_http_delay_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    ngx_int_t                   rc;
+    ngx_chain_t                *cl, *ln;
+    ngx_http_cleanup_t         *cln;
+    ngx_http_delay_body_ctx_t  *ctx;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "delay request body filter");
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_delay_body_filter_module);
+
+    if (ctx == NULL) {
+        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_delay_body_ctx_t));
+        if (ctx == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        ngx_http_set_ctx(r, ctx, ngx_http_delay_body_filter_module);
+
+        r->request_body->filter_need_buffering = 1;
+    }
+
+    if (ngx_chain_add_copy(r->pool, &ctx->out, in) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (!ctx->event.timedout) {
+        if (!ctx->event.timer_set) {
+
+            /* cleanup to remove the timer in case of abnormal termination */
+
+            cln = ngx_http_cleanup_add(r, 0);
+            if (cln == NULL) {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+
+            cln->handler = ngx_http_delay_body_cleanup;
+            cln->data = ctx;
+
+            /* add timer */
+
+            ctx->event.handler = ngx_http_delay_body_event_handler;
+            ctx->event.data = r;
+            ctx->event.log = r->connection->log;
+
+            ngx_add_timer(&ctx->event, NGX_HTTP_DELAY_BODY);
+        }
+
+        return ngx_http_next_request_body_filter(r, NULL);
+    }
+
+    rc = ngx_http_next_request_body_filter(r, ctx->out);
+
+    for (cl = ctx->out; cl; /* void */) {
+        ln = cl;
+        cl = cl->next;
+        ngx_free_chain(r->pool, ln);
+    }
+
+    ctx->out = NULL;
+
+    return rc;
+}
+
+
+static void
+ngx_http_delay_body_cleanup(void *data)
+{
+    ngx_http_delay_body_ctx_t *ctx = data;
+
+    if (ctx->event.timer_set) {
+        ngx_del_timer(&ctx->event);
+    }
+}
+
+
+static void
+ngx_http_delay_body_event_handler(ngx_event_t *ev)
+{
+    ngx_connection_t    *c;
+    ngx_http_request_t  *r;
+
+    r = ev->data;
+    c = r->connection;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                   "delay request body event");
+
+    ngx_post_event(c->read, &ngx_posted_events);
+}
+
+
+static ngx_int_t
+ngx_http_delay_body_init(ngx_conf_t *cf)
+{
+    ngx_http_next_request_body_filter = ngx_http_top_request_body_filter;
+    ngx_http_top_request_body_filter = ngx_http_delay_body_filter;
+
+    return NGX_OK;
+}
+```
+
+## HTTP-Ответ
+
+В nginx HTTP-ответ генерируется путем отправки заголовка ответа, за которым следует необязательное тело ответа. Как заголовок, так и тело передаются через цепочку фильтров и в конечном итоге записываются в клиентский сокет. Модуль nginx может установить свой обработчик в цепочку фильтров заголовка или тела и обрабатывать выходные данные, поступающие от предыдущего обработчика.
+
+## Заголовок ответа
+
+Функция ngx_http_send_header(r) отправляет выходной заголовок. Не вызывайте эту функцию до тех пор, пока r->headers_out не будет содержать все данные, необходимые для создания заголовка HTTP-ответа. Поле статуса в r->headers_out всегда должно быть задано. Если статус ответа указывает на то, что текст ответа следует за заголовком, также можно задать значение content_length_n. Значение по умолчанию для этого поля равно -1, что означает, что размер основного текста неизвестен. В этом случае используется фрагментированная кодировка передачи. Чтобы вывести произвольный заголовок, добавьте список заголовков.
+
+```c
+static ngx_int_t
+ngx_http_foo_content_handler(ngx_http_request_t *r)
+{
+    ngx_int_t         rc;
+    ngx_table_elt_t  *h;
+
+    /* send header */
+
+    r->headers_out.status = NGX_HTTP_OK;
+    r->headers_out.content_length_n = 3;
+
+    /* X-Foo: foo */
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    h->hash = 1;
+    ngx_str_set(&h->key, "X-Foo");
+    ngx_str_set(&h->value, "foo");
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
+    }
+
+    /* send body */
+
+    ...
+}
+```
+
+## Фильтрация заголовков ответа
+
+Функция ngx_http_send_header(r) вызывает цепочку фильтров заголовков, вызывая первый обработчик фильтра заголовков, хранящийся в переменной ngx_http_top_header_filter. Предполагается, что каждый обработчик заголовка вызывает следующий обработчик в цепочке до тех пор, пока не будет вызван последний обработчик ngx_http_header_filter(r). Конечный обработчик заголовка создает HTTP-ответ на основе r->headers_out и передает его в ngx_http_write_filter для вывода.
+
+Чтобы добавить обработчик в цепочку фильтров заголовков, сохраните его адрес в глобальной переменной ngx_http_top_header_filter во время настройки. Предыдущий адрес обработчика обычно хранится в статической переменной в модуле и вызывается новым обработчиком перед завершением работы.
+
+Следующий пример модуля фильтрации заголовков добавляет HTTP-заголовок "X-Foo: foo" к каждому ответу со статусом 200.
+
+```c
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+
+
+static ngx_int_t ngx_http_foo_header_filter(ngx_http_request_t *r);
+static ngx_int_t ngx_http_foo_header_filter_init(ngx_conf_t *cf);
+
+
+static ngx_http_module_t  ngx_http_foo_header_filter_module_ctx = {
+    NULL,                                   /* preconfiguration */
+    ngx_http_foo_header_filter_init,        /* postconfiguration */
+
+    NULL,                                   /* create main configuration */
+    NULL,                                   /* init main configuration */
+
+    NULL,                                   /* create server configuration */
+    NULL,                                   /* merge server configuration */
+
+    NULL,                                   /* create location configuration */
+    NULL                                    /* merge location configuration */
+};
+
+
+ngx_module_t  ngx_http_foo_header_filter_module = {
+    NGX_MODULE_V1,
+    &ngx_http_foo_header_filter_module_ctx, /* module context */
+    NULL,                                   /* module directives */
+    NGX_HTTP_MODULE,                        /* module type */
+    NULL,                                   /* init master */
+    NULL,                                   /* init module */
+    NULL,                                   /* init process */
+    NULL,                                   /* init thread */
+    NULL,                                   /* exit thread */
+    NULL,                                   /* exit process */
+    NULL,                                   /* exit master */
+    NGX_MODULE_V1_PADDING
+};
+
+
+static ngx_http_output_header_filter_pt  ngx_http_next_header_filter;
+
+
+static ngx_int_t
+ngx_http_foo_header_filter(ngx_http_request_t *r)
+{
+    ngx_table_elt_t  *h;
+
+    /*
+     * The filter handler adds "X-Foo: foo" header
+     * to every HTTP 200 response
+     */
+
+    if (r->headers_out.status != NGX_HTTP_OK) {
+        return ngx_http_next_header_filter(r);
+    }
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    h->hash = 1;
+    ngx_str_set(&h->key, "X-Foo");
+    ngx_str_set(&h->value, "foo");
+
+    return ngx_http_next_header_filter(r);
+}
+
+
+static ngx_int_t
+ngx_http_foo_header_filter_init(ngx_conf_t *cf)
+{
+    ngx_http_next_header_filter = ngx_http_top_header_filter;
+    ngx_http_top_header_filter = ngx_http_foo_header_filter;
+
+    return NGX_OK;
+}
+```
+
+## Тело ответа
+
+Чтобы отправить текст ответа, вызовите функцию ngx_http_output_filter(r, cl). Эту функцию можно вызывать несколько раз. Каждый раз она отправляет часть текста ответа в виде цепочки буферов. Установите флаг last_buf в буфере последнего тела.
+
+Следующий пример выдает полный HTTP-ответ с "foo" в качестве тела. Чтобы пример работал как подзапрос, так и основной запрос, в последнем буфере выходных данных устанавливается флаг last_in_chain. Флаг last_buf установлен только для основного запроса, поскольку последний буфер для подзапроса не завершает весь вывод.
+
+```c
+static ngx_int_t
+ngx_http_bar_content_handler(ngx_http_request_t *r)
+{
+    ngx_int_t     rc;
+    ngx_buf_t    *b;
+    ngx_chain_t   out;
+
+    /* send header */
+
+    r->headers_out.status = NGX_HTTP_OK;
+    r->headers_out.content_length_n = 3;
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
+    }
+
+    /* send body */
+
+    b = ngx_calloc_buf(r->pool);
+    if (b == NULL) {
+        return NGX_ERROR;
+    }
+
+    b->last_buf = (r == r->main) ? 1 : 0;
+    b->last_in_chain = 1;
+
+    b->memory = 1;
+
+    b->pos = (u_char *) "foo";
+    b->last = b->pos + 3;
+
+    out.buf = b;
+    out.next = NULL;
+
+    return ngx_http_output_filter(r, &out);
+}
+```
+
+## Фильтрация тела ответа
+
+Функция ngx_http_output_filter(r, cl) вызывает цепочку фильтров тела, вызывая первый обработчик фильтра тела, хранящийся в переменной ngx_http_top_body_filter. Предполагается, что каждый обработчик тела вызывает следующий обработчик в цепочке до тех пор, пока не будет вызван конечный обработчик ngx_http_write_filter(r, cl).
+
+Обработчик основного фильтра получает цепочку буферов. Предполагается, что обработчик обрабатывает буферы и передает, возможно, новую цепочку следующему обработчику. Стоит отметить, что звенья цепочки ngx_chain_t входящей цепочки принадлежат вызывающей стороне и не должны использоваться повторно или изменяться. Сразу после завершения обработки вызывающая сторона может использовать свои выходные звенья цепочки для отслеживания отправленных буферов. Чтобы сохранить цепочку буферов или заменить некоторые буферы перед переходом к следующему фильтру, обработчику необходимо выделить свои собственные звенья цепочки.
+
+Ниже приведен пример простого фильтра по тексту, который подсчитывает количество байт в тексте. Результат доступен в виде переменной $counter, которую можно использовать в журнале доступа.
+
+```c
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+
+
+typedef struct {
+    off_t  count;
+} ngx_http_counter_filter_ctx_t;
+
+
+static ngx_int_t ngx_http_counter_body_filter(ngx_http_request_t *r,
+    ngx_chain_t *in);
+static ngx_int_t ngx_http_counter_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_counter_add_variables(ngx_conf_t *cf);
+static ngx_int_t ngx_http_counter_filter_init(ngx_conf_t *cf);
+
+
+static ngx_http_module_t  ngx_http_counter_filter_module_ctx = {
+    ngx_http_counter_add_variables,        /* preconfiguration */
+    ngx_http_counter_filter_init,          /* postconfiguration */
+
+    NULL,                                  /* create main configuration */
+    NULL,                                  /* init main configuration */
+
+    NULL,                                  /* create server configuration */
+    NULL,                                  /* merge server configuration */
+
+    NULL,                                  /* create location configuration */
+    NULL                                   /* merge location configuration */
+};
+
+
+ngx_module_t  ngx_http_counter_filter_module = {
+    NGX_MODULE_V1,
+    &ngx_http_counter_filter_module_ctx,   /* module context */
+    NULL,                                  /* module directives */
+    NGX_HTTP_MODULE,                       /* module type */
+    NULL,                                  /* init master */
+    NULL,                                  /* init module */
+    NULL,                                  /* init process */
+    NULL,                                  /* init thread */
+    NULL,                                  /* exit thread */
+    NULL,                                  /* exit process */
+    NULL,                                  /* exit master */
+    NGX_MODULE_V1_PADDING
+};
+
+
+static ngx_http_output_body_filter_pt  ngx_http_next_body_filter;
+
+static ngx_str_t  ngx_http_counter_name = ngx_string("counter");
+
+
+static ngx_int_t
+ngx_http_counter_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    ngx_chain_t                    *cl;
+    ngx_http_counter_filter_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_counter_filter_module);
+    if (ctx == NULL) {
+        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_counter_filter_ctx_t));
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_http_set_ctx(r, ctx, ngx_http_counter_filter_module);
+    }
+
+    for (cl = in; cl; cl = cl->next) {
+        ctx->count += ngx_buf_size(cl->buf);
+    }
+
+    return ngx_http_next_body_filter(r, in);
+}
+
+
+static ngx_int_t
+ngx_http_counter_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
+    uintptr_t data)
+{
+    u_char                         *p;
+    ngx_http_counter_filter_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_counter_filter_module);
+    if (ctx == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    p = ngx_pnalloc(r->pool, NGX_OFF_T_LEN);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    v->data = p;
+    v->len = ngx_sprintf(p, "%O", ctx->count) - p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_counter_add_variables(ngx_conf_t *cf)
+{
+    ngx_http_variable_t  *var;
+
+    var = ngx_http_add_variable(cf, &ngx_http_counter_name, 0);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_counter_variable;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_counter_filter_init(ngx_conf_t *cf)
+{
+    ngx_http_next_body_filter = ngx_http_top_body_filter;
+    ngx_http_top_body_filter = ngx_http_counter_body_filter;
+
+    return NGX_OK;
+}
+```
+
+## Создание модулей фильтров
+
+При написании фильтра по тексту или заголовку обратите особое внимание на расположение фильтра в порядке фильтрации. В стандартных модулях nginx зарегистрировано несколько фильтров по тексту и заголовку. Стандартные модули nginx регистрируют ряд фильтров head и body, и важно зарегистрировать новый модуль фильтрации в нужном для них месте. Обычно модули регистрируют фильтры в своих обработчиках post configurationhandlers. Порядок, в котором вызываются фильтры во время обработки, очевидно, является обратным порядку, в котором они регистрируются.
+
+Для модулей фильтрации сторонних производителей nginx предоставляет специальный слот HTTP_AUX_FILTER_MODULES. Чтобы зарегистрировать модуль фильтрации в этом слоте, задайте переменной ngx_module_type значение HTTP_AUX_FILTER в конфигурации модуля.
+
+В следующем примере показан конфигурационный файл модуля фильтрации, предполагающий, что для модуля используется только один исходный файл, ngx_http_foo_filter_module.c.
+
+```
+ngx_module_type=HTTP_AUX_FILTER
+ngx_module_name=ngx_http_foo_filter_module
+ngx_module_srcs="$ngx_addon_dir/ngx_http_foo_filter_module.c"
+
+. auto/module
+```
+
+## Переиспользование буффера
+
+При выдаче или изменении потока буферов часто желательно повторно использовать выделенные буферы. Стандартный и широко распространенный подход в коде nginx заключается в том, чтобы поддерживать две цепочки буферов для этой цели: свободную и занятую. В цепочке "free" хранятся все свободные буферы, которые можно использовать повторно. В цепочке "busy" хранятся все буферы, отправленные текущим модулем, которые все еще используются каким-либо другим обработчиком фильтра. Буфер считается используемым, если его размер больше нуля. Обычно, когда буфер используется фильтром, его позиция (или file_pos для файлового буфера) перемещается в положение last (file_last для файлового буфера). Как только буфер полностью израсходован, он готов к повторному использованию. Чтобы добавить вновь освобожденные буферы в свободную цепочку, достаточно выполнить итерацию по занятой цепочке и переместить буферы нулевого размера в начале ее в положение free. Эта операция настолько распространена, что для нее существует специальная функция ngx_chain_update_chains(free, busy, out, tag). Функция добавляет выходную цепочку out к busy и перемещает свободные буферы из верхней части busy в free. Повторно используются только буферы с указанным тегом. Это позволяет модулю повторно использовать только те буферы, которые он выделил сам.
+
+Следующий пример - основной фильтр, который вставляет строку “foo” перед каждым входящим буфером. Новые буферы, выделенные модулем, по возможности используются повторно. Обратите внимание, что для правильной работы этого примера также требуется настройка фильтра заголовка и сброс значения content_length_n до -1, но соответствующий код здесь не приводится.
+
+```c
+typedef struct {
+    ngx_chain_t  *free;
+    ngx_chain_t  *busy;
+}  ngx_http_foo_filter_ctx_t;
+
+
+ngx_int_t
+ngx_http_foo_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    ngx_int_t                   rc;
+    ngx_buf_t                  *b;
+    ngx_chain_t                *cl, *tl, *out, **ll;
+    ngx_http_foo_filter_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_foo_filter_module);
+    if (ctx == NULL) {
+        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_foo_filter_ctx_t));
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_http_set_ctx(r, ctx, ngx_http_foo_filter_module);
+    }
+
+    /* create a new chain "out" from "in" with all the changes */
+
+    ll = &out;
+
+    for (cl = in; cl; cl = cl->next) {
+
+        /* append "foo" in a reused buffer if possible */
+
+        tl = ngx_chain_get_free_buf(r->pool, &ctx->free);
+        if (tl == NULL) {
+            return NGX_ERROR;
+        }
+
+        b = tl->buf;
+        b->tag = (ngx_buf_tag_t) &ngx_http_foo_filter_module;
+        b->memory = 1;
+        b->pos = (u_char *) "foo";
+        b->last = b->pos + 3;
+
+        *ll = tl;
+        ll = &tl->next;
+
+        /* append the next incoming buffer */
+
+        tl = ngx_alloc_chain_link(r->pool);
+        if (tl == NULL) {
+            return NGX_ERROR;
+        }
+
+        tl->buf = cl->buf;
+        *ll = tl;
+        ll = &tl->next;
+    }
+
+    *ll = NULL;
+
+    /* send the new chain */
+
+    rc = ngx_http_next_body_filter(r, out);
+
+    /* update "busy" and "free" chains for reuse */
+
+    ngx_chain_update_chains(r->pool, &ctx->free, &ctx->busy, &out,
+                            (ngx_buf_tag_t) &ngx_http_foo_filter_module);
+
+    return rc;
+}
+```
+
 ## Балансировка нагрузки
 
 Модуль ngx_http_upstream_module обеспечивает базовую функциональность, необходимую для передачи запросов удаленным серверам. Модули, реализующие определенные протоколы, такие как HTTP или FastCGI, используют эту функциональность. Модуль также предоставляет интерфейс для создания пользовательских модулей балансировки нагрузки и реализует стандартный метод round-robin.
