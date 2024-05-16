@@ -6,6 +6,8 @@
 
 [Разделяемая память](https://github.com/SUPERCOMPTEAM/NeuroModule/wiki/Разделяемая-память)
 
+[Механизм slab‐ов nginx](https://github.com/SUPERCOMPTEAM/NeuroModule/wiki/Механизм-slab‐ов-nginx)
+
 [Http Nginx](https://github.com/SUPERCOMPTEAM/NeuroRobin/wiki/http) - все про http в nginx
 
 [Руководство для разработчика модуля nginx](https://github.com/mibamur/nginx-modules-guide/blob/master/small-dev-nginx-modules-guide-RU.md#prerequisites)
